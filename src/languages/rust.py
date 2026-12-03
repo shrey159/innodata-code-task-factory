@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base import BaseLanguageAdapter, DEFAULT_IGNORED_DIRS, TestResultMap
@@ -15,7 +16,7 @@ from .base import BaseLanguageAdapter, DEFAULT_IGNORED_DIRS, TestResultMap
 _RS_USE_RE = re.compile(r"^\s*(?:pub\s+)?use\s+([^;]+);")
 _RS_STRUCT_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _RS_FN_RE = re.compile(r"^\s*(?:(pub)(?:\([^)]*\))?\s+)?(?:(async)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\(([^)]*)\)(?:\s*->\s*([^\{;]+))?")
-_RS_TEST_LINE_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)")
+_RS_TEST_LINE_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)")
 
 
 class RustAdapter(BaseLanguageAdapter):
@@ -139,10 +140,11 @@ class RustAdapter(BaseLanguageAdapter):
             cmd.extend(["--test", "test_feature_patch"])
         try:
             res = subprocess.run(
-                cmd, cwd=work_dir, capture_output=True, text=True,
+                cmd, cwd=work_dir, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
             )
-            out = res.stdout + "\n" + res.stderr
+            out = res.stdout
             return res.returncode, out, self.parse_test_output(out)
         except subprocess.TimeoutExpired:
             return -1, f"cargo test timed out after {timeout} seconds.", {}
@@ -155,10 +157,38 @@ class RustAdapter(BaseLanguageAdapter):
         current_suite = "cargo"
         reported_count = 0
         summary_count_found = False
+        current_failure_id: Optional[str] = None
+        current_failure_lines: List[str] = []
+
+        def finish_failure() -> None:
+            if current_failure_id and current_failure_lines:
+                results.failure_details[current_failure_id] = "\n".join(
+                    line.rstrip() for line in current_failure_lines
+                ).strip()
+
         for line in output.splitlines():
             suite_match = re.search(r"\bRunning (.+?) \(", line)
             if suite_match:
                 current_suite = suite_match.group(1).replace("\\", "/").strip()
+            doctest_suite_match = re.match(r"^Doc-tests(?:\s+(.+?))?$", line.strip())
+            if doctest_suite_match:
+                current_suite = f"doctests {doctest_suite_match.group(1) or 'unknown'}"
+            failure_match = re.match(r"^----\s+(.+?)\s+stdout\s+----$", line.strip())
+            if failure_match:
+                finish_failure()
+                current_failure_id = f"{current_suite}::{failure_match.group(1)}"
+                current_failure_lines = []
+                continue
+            if current_failure_id and (
+                line.strip() == "failures:"
+                or line.strip().startswith("test result:")
+            ):
+                finish_failure()
+                current_failure_id = None
+                current_failure_lines = []
+                continue
+            if current_failure_id:
+                current_failure_lines.append(line)
             count_match = re.search(r"\brunning\s+(\d+)\s+tests?\b", line)
             if count_match:
                 reported_count += int(count_match.group(1))
@@ -172,6 +202,22 @@ class RustAdapter(BaseLanguageAdapter):
                     else "skipped" if status == "ignored"
                     else "failed"
                 )
+        finish_failure()
+        doctest_ids = [
+            test_id for test_id in results if test_id.startswith("doctests ")
+        ]
+        stable_doctest_ids = {
+            test_id: re.sub(r" \(line \d+\)$", "", test_id)
+            for test_id in doctest_ids
+        }
+        stable_id_counts = Counter(stable_doctest_ids.values())
+        for test_id, stable_id in stable_doctest_ids.items():
+            if stable_id_counts[stable_id] != 1:
+                continue
+            results[stable_id] = results.pop(test_id)
+            failure_detail = results.failure_details.pop(test_id, None)
+            if failure_detail is not None:
+                results.failure_details[stable_id] = failure_detail
         results.discovered_count = (
             reported_count if summary_count_found else len(results)
         )
@@ -180,7 +226,12 @@ class RustAdapter(BaseLanguageAdapter):
                 f"Cargo reported {reported_count} tests but {len(results)} individual "
                 "test results were parsed."
             )
-        if re.search(r"^error(?:\[E\d+\])?:|^error: could not compile", output, re.MULTILINE):
+        if re.search(
+            r"^error(?:\[E\d+\])?: (?!test failed, to rerun pass\b)"
+            r"|^error: could not compile",
+            output,
+            re.MULTILINE,
+        ):
             results.report_error = (
                 (results.report_error + " " if results.report_error else "")
                 + "Cargo reported a compiler/build error."
@@ -203,7 +254,10 @@ class RustAdapter(BaseLanguageAdapter):
 
     def canonical_test_id(self, test_id: str) -> str:
         normalized = super().canonical_test_id(test_id)
-        return normalized.replace("test_feature_patch::test_feature_patch::", "test_feature_patch::")
+        normalized = normalized.replace(
+            "test_feature_patch::test_feature_patch::", "test_feature_patch::"
+        )
+        return normalized
 
     def get_leakage_regexes(self) -> List[re.Pattern]:
         return [re.compile(r"\b[a-zA-Z0-9_\-./]+\.rs:\d+(?::\d+)?\b", re.IGNORECASE)]

@@ -84,17 +84,19 @@ class FactoryRepairIntegrationTests(unittest.TestCase):
         )
         result.step2_failed_test_ids = [test_id] if negative_check else []
         if patch_applied:
+            step3_results = {
+                test_id: "passed" if positive_check else "failed",
+                "tests.test_existing::test_ok": "passed",
+            }
             result.step3_evidence = RunEvidence(
                 outcome=RunOutcome.PASS if positive_check else RunOutcome.FAIL,
-                discovered_count=1,
-                executed_count=1,
-                passed_count=1 if positive_check else 0,
+                discovered_count=2,
+                executed_count=2,
+                passed_count=2 if positive_check else 1,
                 failed_count=0 if positive_check else 1,
                 skipped_count=0,
                 error_count=0,
-                test_results={
-                    test_id: "passed" if positive_check else "failed",
-                },
+                test_results=step3_results,
                 exit_code=0 if positive_check else 1,
             )
         result.logs = {
@@ -1046,8 +1048,11 @@ class TestTaskPackager(unittest.TestCase):
             {test_id: "failed"}, exit_code=1,
         )
         self.verification.step3_evidence = RunEvidence(
-            RunOutcome.PASS, 1, 1, 1, 0, 0, 0,
-            {test_id: "passed"},
+            RunOutcome.PASS, 2, 2, 2, 0, 0, 0,
+            {
+                test_id: "passed",
+                "tests.test_existing::test_ok": "passed",
+            },
         )
         self.verification.step2_failed_test_ids = [test_id]
         self.verification.logs = {}

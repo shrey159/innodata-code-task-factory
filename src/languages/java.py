@@ -69,6 +69,41 @@ class JavaAdapter(BaseLanguageAdapter):
             "manifests": manifests,
         }
 
+    def generated_test_relpath(
+        self, work_dir: Optional[str] = None, target_file: Optional[str] = None
+    ) -> str:
+        if not work_dir or not target_file:
+            return self.test_file_relpath
+
+        root = os.path.abspath(work_dir)
+        target = os.path.abspath(
+            target_file if os.path.isabs(target_file) else os.path.join(root, target_file)
+        )
+        try:
+            relative_target = os.path.relpath(target, root)
+        except ValueError:
+            return self.test_file_relpath
+        if relative_target == os.pardir or relative_target.startswith(
+            os.pardir + os.sep
+        ):
+            return self.test_file_relpath
+
+        module_dir = os.path.dirname(target)
+        while module_dir != root:
+            if any(
+                os.path.isfile(os.path.join(module_dir, build_file))
+                for build_file in ("pom.xml", "build.gradle", "build.gradle.kts")
+            ):
+                return os.path.join(
+                    os.path.relpath(module_dir, root), self.test_file_relpath
+                )
+            parent_dir = os.path.dirname(module_dir)
+            if parent_dir == module_dir:
+                break
+            module_dir = parent_dir
+
+        return self.test_file_relpath
+
     def is_test_file(self, rel_path: str, full_path: str) -> bool:
         norm = rel_path.replace("\\", "/")
         return "/src/test/" in f"/{norm}" or norm.endswith(("Test.java", "Tests.java"))
@@ -131,7 +166,8 @@ class JavaAdapter(BaseLanguageAdapter):
             if target_test:
                 cmd.append("-Dtest=FeaturePatchTest")
         else:
-            gradlew = os.path.join(work_dir, "gradlew")
+            wrapper_name = "gradlew.bat" if os.name == "nt" else "gradlew"
+            gradlew = os.path.join(work_dir, wrapper_name)
             gradle = gradlew if os.path.isfile(gradlew) else shutil.which("gradle")
             if not gradle:
                 return -1, "gradle is not installed in PATH.", {}
@@ -196,7 +232,13 @@ class JavaAdapter(BaseLanguageAdapter):
             for xml_file in glob.glob(report_glob, recursive=True):
                 found_report = True
                 parsed = parse_junit_xml(xml_file)
-                results.update(parsed)
+                for test_id, status in parsed.items():
+                    results[test_id] = status
+                    detail = parsed.failure_details.get(test_id)
+                    if detail:
+                        results.failure_details[test_id] = detail
+                    else:
+                        results.failure_details.pop(test_id, None)
                 discovered_count += parsed.discovered_count or 0
                 if parsed.report_error:
                     report_errors.append(parsed.report_error)

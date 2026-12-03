@@ -58,7 +58,7 @@ class DockerCommandTests(unittest.TestCase):
             command = DockerSandboxRunner._build_container_command(
                 CppAdapter(), work_dir, None, "_factory_junit.xml"
             )
-            self.assertIn("--output-junit=_factory_junit.xml", command)
+            self.assertIn("--output-junit _factory_junit.xml", command)
 
             command = DockerSandboxRunner._build_container_command(
                 GoAdapter(), work_dir, None, "_factory_junit.xml"
@@ -344,6 +344,105 @@ class DockerEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(mixed.outcome, RunOutcome.ERROR)
 
+    def test_java_maven_failure_details_are_preserved_by_test_id(self):
+        adapter = JavaAdapter()
+        with tempfile.TemporaryDirectory() as work_dir:
+            with open(os.path.join(work_dir, "pom.xml"), "w", encoding="utf-8") as pom:
+                pom.write("<project/>")
+            report_dir = os.path.join(
+                work_dir, "module-a", "target", "surefire-reports"
+            )
+            os.makedirs(report_dir)
+            with open(
+                os.path.join(report_dir, "TEST-Alpha.xml"), "w", encoding="utf-8"
+            ) as report:
+                report.write(
+                    '<testsuite tests="2">'
+                    '<testcase classname="module.alpha.AlphaTest" name="fails">'
+                    '<failure message="assertion mismatch">at AlphaTest.java:12</failure>'
+                    "</testcase>"
+                    '<testcase classname="module.alpha.AlphaTest" name="passes"/>'
+                    "</testsuite>"
+                )
+
+            results = adapter.collect_test_results(work_dir, 1, "Maven test failed")
+
+        failed_id = "module.alpha.AlphaTest::fails"
+        passed_id = "module.alpha.AlphaTest::passes"
+        self.assertEqual(results[failed_id], "failed")
+        self.assertEqual(results[passed_id], "passed")
+        self.assertEqual(
+            results.failure_details,
+            {failed_id: "assertion mismatch\nat AlphaTest.java:12"},
+        )
+        evidence = adapter.evidence_from_test_run(1, "Maven test failed", results)
+        self.assertEqual(evidence.outcome, RunOutcome.FAIL)
+        self.assertIn(f"FAILED {failed_id}:", evidence.diagnostics)
+        self.assertIn("at AlphaTest.java:12", evidence.diagnostics)
+
+    def test_java_maven_module_reports_keep_multiple_failure_details_separate(self):
+        adapter = JavaAdapter()
+        with tempfile.TemporaryDirectory() as work_dir:
+            with open(os.path.join(work_dir, "pom.xml"), "w", encoding="utf-8") as pom:
+                pom.write("<project/>")
+            reports = {
+                os.path.join(
+                    "module-a", "target", "surefire-reports", "TEST-Alpha.xml"
+                ): (
+                    '<testsuite tests="1"><testcase '
+                    'classname="module.alpha.AlphaTest" name="fails">'
+                    '<failure message="alpha failure">alpha stack</failure>'
+                    "</testcase></testsuite>"
+                ),
+                os.path.join(
+                    "module-b", "target", "surefire-reports", "TEST-Beta.xml"
+                ): (
+                    '<testsuite tests="1"><testcase '
+                    'classname="module.beta.BetaTest" name="fails">'
+                    '<failure message="beta failure">beta stack</failure>'
+                    "</testcase></testsuite>"
+                ),
+            }
+            for relative_path, xml in reports.items():
+                report_path = os.path.join(work_dir, relative_path)
+                os.makedirs(os.path.dirname(report_path), exist_ok=True)
+                with open(report_path, "w", encoding="utf-8") as report:
+                    report.write(xml)
+
+            results = adapter.collect_test_results(work_dir, 1, "Maven test failed")
+
+        self.assertEqual(
+            results.failure_details,
+            {
+                "module.alpha.AlphaTest::fails": "alpha failure\nalpha stack",
+                "module.beta.BetaTest::fails": "beta failure\nbeta stack",
+            },
+        )
+        self.assertEqual(len(results), 2)
+
+    def test_java_malformed_and_missing_reports_are_reported_without_crashing(self):
+        adapter = JavaAdapter()
+        with tempfile.TemporaryDirectory() as work_dir:
+            with open(os.path.join(work_dir, "pom.xml"), "w", encoding="utf-8") as pom:
+                pom.write("<project/>")
+            report_dir = os.path.join(
+                work_dir, "module", "target", "surefire-reports"
+            )
+            os.makedirs(report_dir)
+            malformed_path = os.path.join(report_dir, "TEST-Malformed.xml")
+            with open(malformed_path, "w", encoding="utf-8") as report:
+                report.write("<testsuite><testcase")
+
+            malformed = adapter.collect_test_results(work_dir, 1, "Maven test failed")
+            self.assertIn("could not be parsed", malformed.report_error.lower())
+            self.assertFalse(malformed.failure_details)
+
+            os.remove(malformed_path)
+            missing = adapter.collect_test_results(work_dir, 0, "")
+
+        self.assertIn("report is missing", missing.report_error.lower())
+        self.assertFalse(missing.failure_details)
+
     def test_java_maven_and_gradle_reports_are_fresh_and_classified(self):
         adapter = JavaAdapter()
         testcase = (
@@ -453,6 +552,34 @@ class DockerEvidenceTests(unittest.TestCase):
             )
 
         self.assertEqual(evidence.outcome, RunOutcome.NO_TESTS_FOUND)
+
+
+class JavaModulePathTests(unittest.TestCase):
+    def test_generated_test_path_uses_nearest_maven_or_gradle_module(self):
+        adapter = JavaAdapter()
+        for build_file in ("pom.xml", "build.gradle", "build.gradle.kts"):
+            with self.subTest(build_file=build_file), tempfile.TemporaryDirectory() as repo:
+                root_build = os.path.join(repo, build_file)
+                module_dir = os.path.join(repo, "module-a")
+                os.makedirs(os.path.join(module_dir, "src", "main", "java", "sample"))
+                with open(root_build, "w", encoding="utf-8") as build:
+                    build.write("")
+                with open(
+                    os.path.join(module_dir, build_file), "w", encoding="utf-8"
+                ) as build:
+                    build.write("")
+                target_file = os.path.join(
+                    module_dir, "src", "main", "java", "sample", "Math.java"
+                )
+
+                relpath = adapter.generated_test_relpath(repo, target_file)
+
+                self.assertEqual(
+                    os.path.normpath(relpath),
+                    os.path.normpath(
+                        os.path.join("module-a", adapter.test_file_relpath)
+                    ),
+                )
 
 
 if __name__ == "__main__":

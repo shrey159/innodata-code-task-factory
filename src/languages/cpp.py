@@ -11,7 +11,12 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from .base import BaseLanguageAdapter, DEFAULT_IGNORED_DIRS, parse_junit_xml
+from .base import (
+    BaseLanguageAdapter,
+    DEFAULT_IGNORED_DIRS,
+    TestResultMap,
+    parse_junit_xml,
+)
 
 
 _CPP_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]')
@@ -486,7 +491,10 @@ endif()
             if cfg.returncode != 0:
                 return cfg.returncode, "\n".join(logs), {}
 
-            build_cmd = [cmake_bin, "--build", build_dir, "-j"]
+            parallel_jobs = max(1, min(4, os.cpu_count() or 1))
+            build_cmd = [
+                cmake_bin, "--build", build_dir, "--parallel", str(parallel_jobs)
+            ]
             if target_test:
                 build_cmd.extend(["--target", "factory_feature_test"])
             bld = subprocess.run(
@@ -500,7 +508,14 @@ endif()
             fd, xml_path = tempfile.mkstemp(suffix=".xml", prefix="ctest_")
             os.close(fd)
             try:
-                ctest_cmd = [ctest_bin, "--test-dir", build_dir, "--output-on-failure", f"--output-junit={xml_path}"]
+                ctest_cmd = [
+                    ctest_bin,
+                    "--test-dir",
+                    build_dir,
+                    "--output-on-failure",
+                    "--output-junit",
+                    xml_path,
+                ]
                 if target_test:
                     ctest_cmd.extend(["-R", "^factory_feature_test$"])
                 tst = subprocess.run(
@@ -567,7 +582,7 @@ endif()
                 inc_flags.extend(["-I", p])
 
         logs: List[str] = []
-        results: Dict[str, str] = {}
+        results = TestResultMap()
         worst_code = 0
 
         for label, test_src in tests_to_run:
@@ -588,10 +603,13 @@ endif()
                     [bin_path], cwd=work_dir, capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=timeout,
                 )
-                logs.append(run.stdout + "\n" + run.stderr)
+                run_output = run.stdout + "\n" + run.stderr
+                logs.append(run_output)
                 results[f"{label}::run"] = "passed" if run.returncode == 0 else "failed"
                 if run.returncode != 0:
                     worst_code = run.returncode
+                    if run_output.strip():
+                        results.failure_details[f"{label}::run"] = run_output.strip()
             except subprocess.TimeoutExpired:
                 return -1, f"C++ test timed out after {timeout} seconds.", results
             except Exception as e:

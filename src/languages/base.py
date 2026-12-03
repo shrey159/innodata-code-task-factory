@@ -56,6 +56,7 @@ class TestRunEvidence:
     test_results: Dict[str, str] = field(default_factory=dict)
     exit_code: int = 0
     diagnostics: str = ""
+    failure_details: Dict[str, str] = field(default_factory=dict)
 
     @property
     def failed_test_ids(self) -> List[str]:
@@ -77,6 +78,7 @@ class TestRunEvidence:
             "test_results": dict(self.test_results),
             "exit_code": self.exit_code,
             "diagnostics": self.diagnostics,
+            "failure_details": dict(self.failure_details),
         }
 
 
@@ -429,20 +431,27 @@ class BaseLanguageAdapter(ABC):
             outcome = TestRunOutcome.ERROR
 
         #appended trace logs
-        failure_details = getattr(raw_results, "failure_details", None) or {}
+        raw_failure_details = getattr(raw_results, "failure_details", None) or {}
+        failure_details = {
+            self.canonical_test_id(failed_id): detail
+            for failed_id, detail in raw_failure_details.items()
+            if (
+                isinstance(failed_id, str)
+                and failed_id.strip()
+                and isinstance(detail, str)
+                and detail.strip()
+            )
+        }
         if failure_details:
-         formatted_failures = []
-         for failed_id, detail in list(failure_details.items())[:10]:
-             clean_id = self.canonical_test_id(failed_id)
-             snippet = detail.strip()
-             if len(snippet) > 600:
-                 snippet = snippet[:600] + "...[truncated]"
-             formatted_failures.append(f"FAILED {clean_id}:\n{snippet}")
-         diagnostics = f"{diagnostics}\n\n" + "\n\n".join(formatted_failures)
-         diagnostics = diagnostics.strip()
-        #delete above to rollback
+            formatted_failures = []
+            for failed_id, detail in list(failure_details.items())[:10]:
+                snippet = detail.strip()
+                if len(snippet) > 600:
+                    snippet = snippet[:600] + "...[truncated]"
+                formatted_failures.append(f"FAILED {failed_id}:\n{snippet}")
+            diagnostics = f"{diagnostics}\n\n" + "\n\n".join(formatted_failures)
+            diagnostics = diagnostics.strip()
 
-        
         return TestRunEvidence(
             outcome=outcome,
             discovered_count=discovered_count,
@@ -454,6 +463,7 @@ class BaseLanguageAdapter(ABC):
             test_results=results,
             exit_code=exit_code,
             diagnostics=diagnostics,
+            failure_details=failure_details,
         )
 
     @abstractmethod

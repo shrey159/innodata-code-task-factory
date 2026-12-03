@@ -303,6 +303,7 @@ def main():
                 repo_meta=repo_meta,
                 rigor_check=rigor,
                 repo_path=repo_path,
+                generated_test_relpath=verification.generated_test_relpath,
             )
             print(f"  -> Packaged into: {package_dir}")
             task_results.append((task_id, task_status))

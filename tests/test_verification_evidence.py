@@ -396,6 +396,83 @@ class NativeRunnerParserTests(unittest.TestCase):
         self.assertEqual(evidence.discovered_count, 1)
         self.assertTrue(any(adapter.is_new_test(test_id) for test_id in evidence.passed_test_ids))
 
+    def test_typescript_node_junit_failure_details_keep_prefixed_test_identity(self):
+        adapter = TypeScriptAdapter()
+        with tempfile.TemporaryDirectory() as repo:
+            relative_test = "tests/test_feature_patch.test.ts"
+
+            def fake_run(command, **kwargs):
+                report_path = next(
+                    arg.split("=", 1)[1]
+                    for arg in command
+                    if arg.startswith("--test-reporter-destination=")
+                )
+                with open(report_path, "w", encoding="utf-8") as report:
+                    report.write(
+                        '<testsuites tests="1"><testsuite tests="1">'
+                        '<testcase classname="generated" name="test generated">'
+                        '<failure message="assertion mismatch">stack trace</failure>'
+                        "</testcase></testsuite></testsuites>"
+                    )
+                return subprocess.CompletedProcess(command, 1, "", "")
+
+            with patch("src.languages.typescript.subprocess.run", side_effect=fake_run):
+                code, diagnostics, results = adapter._run_node_test_single(
+                    repo, "node", [relative_test], relative_test, 10
+                )
+
+        test_id = f"{relative_test.replace(os.sep, '/')}::test generated"
+        self.assertEqual(results[test_id], "failed")
+        self.assertEqual(
+            results.failure_details,
+            {test_id: "assertion mismatch\nstack trace"},
+        )
+        evidence = adapter.evidence_from_test_run(code, diagnostics, results)
+        self.assertIn(f"FAILED {test_id}:", evidence.diagnostics)
+        self.assertIn("stack trace", evidence.diagnostics)
+        expected_detail = {test_id: "assertion mismatch\nstack trace"}
+        self.assertEqual(evidence.failure_details, expected_detail)
+
+        validation = VerificationResult(adapter=adapter)
+        validation.step2_evidence = evidence
+        serialized = validation.to_dict(max_log_chars=8)
+        self.assertEqual(
+            serialized["step_evidence"]["step2_negative_check"]["failure_details"],
+            expected_detail,
+        )
+
+    def test_typescript_node_aggregates_failure_details_from_each_test_run(self):
+        adapter = TypeScriptAdapter()
+        with tempfile.TemporaryDirectory() as repo:
+            test_dir = os.path.join(repo, "tests")
+            os.makedirs(test_dir)
+            for name in ("existing.test.ts", "test_feature_patch.test.ts"):
+                with open(os.path.join(test_dir, name), "w", encoding="utf-8") as test:
+                    test.write("")
+
+            def fake_run(work_dir, node_bin, test_files, prefix, timeout):
+                results = ResultMap()
+                test_id = f"{prefix}::failure"
+                results[test_id] = "failed"
+                results.failure_details[test_id] = f"{prefix} detail"
+                return 1, "", results
+
+            with (
+                patch("src.languages.typescript.shutil.which", return_value="node"),
+                patch.object(adapter, "_run_node_test_single", side_effect=fake_run),
+            ):
+                _, _, results = adapter._run_node_test(repo, None, 10)
+
+        self.assertEqual(
+            results.failure_details,
+            {
+                "existing_tests::failure": "existing_tests detail",
+                "tests/test_feature_patch.test.ts::failure": (
+                    "tests/test_feature_patch.test.ts detail"
+                ),
+            },
+        )
+
     def test_typescript_node_file_import_failure_is_not_a_test_failure(self):
         adapter = TypeScriptAdapter()
         with tempfile.TemporaryDirectory() as repo:
@@ -569,6 +646,64 @@ class NativeRunnerParserTests(unittest.TestCase):
         self.assertEqual(evidence.outcome, RunOutcome.PASS)
         self.assertEqual(evidence.passed_count, 1)
 
+    def test_typescript_jest_target_path_uses_forward_slashes(self):
+        adapter = TypeScriptAdapter()
+        with tempfile.TemporaryDirectory() as repo:
+            target_test = os.path.join(repo, "tests", "test_feature_patch.test.ts")
+            command_args = []
+
+            def fake_run(command, **kwargs):
+                command_args.extend(command)
+                report_path = next(
+                    arg.split("=", 1)[1]
+                    for arg in command
+                    if arg.startswith("--outputFile=")
+                )
+                with open(report_path, "w", encoding="utf-8") as report:
+                    json.dump({"numTotalTests": 0, "testResults": []}, report)
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch("src.languages.typescript.subprocess.run", side_effect=fake_run):
+                adapter._run_jest(repo, "jest", target_test, 10)
+
+        self.assertEqual(command_args[-1], "tests/test_feature_patch.test.ts")
+
+    def test_typescript_jest_failure_messages_are_preserved(self):
+        adapter = TypeScriptAdapter()
+        with tempfile.TemporaryDirectory() as repo:
+            report_path = os.path.join(repo, "jest.json")
+            with open(report_path, "w", encoding="utf-8") as report:
+                json.dump(
+                    {
+                        "numTotalTests": 1,
+                        "testResults": [
+                            {
+                                "name": os.path.join(repo, "tests", "sample.test.js"),
+                                "assertionResults": [
+                                    {
+                                        "fullName": "sample fails",
+                                        "status": "failed",
+                                        "failureMessages": [
+                                            "Expected: 3\nReceived: 4",
+                                            "at sample.test.js:12",
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    report,
+                )
+
+            results = adapter.parse_jest_report(report_path, repo)
+
+        test_id = "tests/sample.test.js::sample fails"
+        self.assertEqual(results[test_id], "failed")
+        self.assertEqual(
+            results.failure_details[test_id],
+            "Expected: 3\nReceived: 4\nat sample.test.js:12",
+        )
+
     def test_malformed_jest_report_is_an_error(self):
         adapter = TypeScriptAdapter()
         with tempfile.TemporaryDirectory() as repo:
@@ -592,13 +727,13 @@ class NativeRunnerParserTests(unittest.TestCase):
             with open(os.path.join(repo, "CMakeLists.txt"), "w", encoding="utf-8") as cmake:
                 cmake.write("project(fixture)\n")
 
+            build_commands = []
+
             def fake_run(command, **kwargs):
+                if "--build" in command:
+                    build_commands.append(command)
                 if "--test-dir" in command:
-                    report_path = next(
-                        arg.split("=", 1)[1]
-                        for arg in command
-                        if arg.startswith("--output-junit=")
-                    )
+                    report_path = command[command.index("--output-junit") + 1]
                     with open(report_path, "w", encoding="utf-8") as report:
                         report.write(
                             '<testsuites tests="1"><testsuite tests="1">'
@@ -610,12 +745,17 @@ class NativeRunnerParserTests(unittest.TestCase):
             with (
                 patch("src.languages.cpp.shutil.which", side_effect=lambda name: name),
                 patch("src.languages.cpp.subprocess.run", side_effect=fake_run),
+                patch("src.languages.cpp.os.cpu_count", return_value=16),
             ):
                 code, diagnostics, results = adapter._run_cmake_ctest(repo, None, 10)
 
             evidence = adapter.evidence_from_test_run(code, diagnostics, results)
             self.assertEqual(evidence.outcome, RunOutcome.PASS)
             self.assertEqual(evidence.passed_count, 1)
+            self.assertEqual(
+                build_commands[0][build_commands[0].index("--parallel") + 1],
+                "4",
+            )
 
             def build_failure(command, **kwargs):
                 return subprocess.CompletedProcess(
@@ -660,6 +800,30 @@ class NativeRunnerParserTests(unittest.TestCase):
         malformed = adapter.evidence_from_test_run(code, diagnostics, results)
         self.assertEqual(malformed.outcome, RunOutcome.ERROR)
 
+    def test_go_failure_output_is_preserved_by_package_and_test_id(self):
+        output = "\n".join(
+            json.dumps(event)
+            for event in (
+                {
+                    "Action": "output",
+                    "Package": "example.com/fixture",
+                    "Test": "TestFeature",
+                    "Output": "assertion mismatch\n",
+                },
+                {
+                    "Action": "fail",
+                    "Package": "example.com/fixture",
+                    "Test": "TestFeature",
+                },
+            )
+        )
+
+        results = GoAdapter.parse_test_output(output)
+
+        test_id = "example.com/fixture::TestFeature"
+        self.assertEqual(results[test_id], "failed")
+        self.assertEqual(results.failure_details[test_id], "assertion mismatch")
+
     def test_rust_cargo_output_records_suite_identity_and_results(self):
         adapter = RustAdapter()
         output = (
@@ -667,13 +831,23 @@ class NativeRunnerParserTests(unittest.TestCase):
             "running 2 tests\n"
             "test test_generated ... ok\n"
             "test test_other ... FAILED\n"
+            "failures:\n"
+            "---- test_other stdout ----\n"
+            "assertion mismatch\n"
+            "left: 2\nright: 3\n"
+            "failures:\n"
+            "    test_other\n"
+            "test result: FAILED. 1 passed; 1 failed\n"
+            "error: test failed, to rerun pass `--test test_feature_patch`\n"
         )
+        def fake_run(command, **kwargs):
+            self.assertIs(kwargs["stdout"], subprocess.PIPE)
+            self.assertIs(kwargs["stderr"], subprocess.STDOUT)
+            return subprocess.CompletedProcess(command, 1, output, None)
+
         with (
             patch("src.languages.rust.shutil.which", return_value="cargo"),
-            patch(
-                "src.languages.rust.subprocess.run",
-                return_value=subprocess.CompletedProcess([], 1, output, ""),
-            ),
+            patch("src.languages.rust.subprocess.run", side_effect=fake_run),
         ):
             code, diagnostics, results = adapter.run_tests("unused", target_test="test")
         evidence = adapter.evidence_from_test_run(code, diagnostics, results)
@@ -682,6 +856,47 @@ class NativeRunnerParserTests(unittest.TestCase):
         self.assertIn(
             "tests/test_feature_patch.rs::test_generated",
             evidence.passed_test_ids,
+        )
+        self.assertEqual(
+            results.failure_details["tests/test_feature_patch.rs::test_other"],
+            "assertion mismatch\nleft: 2\nright: 3",
+        )
+        self.assertIsNone(results.report_error)
+
+    def test_rust_cargo_output_parses_multiword_doctests_and_stable_ids(self):
+        adapter = RustAdapter()
+        output = (
+            "Doc-tests example\n"
+            "running 3 tests\n"
+            "test src/lib.rs - Example::works (line 20) ... ok\n"
+            "test src/lib.rs - Example::fails (line 40) ... FAILED\n"
+            "test src/lib.rs - Example::fails (line 50) ... ok\n"
+            "failures:\n"
+            "---- src/lib.rs - Example::fails (line 40) stdout ----\n"
+            "assertion mismatch\n"
+            "left: 2\nright: 3\n"
+            "failures:\n"
+            "    src/lib.rs - Example::fails (line 40)\n"
+            "test result: FAILED. 2 passed; 1 failed\n"
+        )
+
+        results = adapter.parse_test_output(output)
+        passed_id = "doctests example::src/lib.rs - Example::works"
+        failed_id = "doctests example::src/lib.rs - Example::fails (line 40)"
+        second_failed_name_id = "doctests example::src/lib.rs - Example::fails (line 50)"
+
+        self.assertEqual(results.discovered_count, 3)
+        self.assertEqual(results[passed_id], "passed")
+        self.assertEqual(results[failed_id], "failed")
+        self.assertEqual(results[second_failed_name_id], "passed")
+        self.assertEqual(
+            results.failure_details[failed_id],
+            "assertion mismatch\nleft: 2\nright: 3",
+        )
+        self.assertIsNone(results.report_error)
+        self.assertEqual(
+            adapter.canonical_test_id(failed_id),
+            failed_id,
         )
 
     def test_java_clears_stale_reports_before_parsing_current_run(self):
@@ -725,7 +940,8 @@ class NativeRunnerParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             with open(os.path.join(repo, "build.gradle"), "w", encoding="utf-8") as gradle:
                 gradle.write("plugins { id 'java' }\n")
-            with open(os.path.join(repo, "gradlew"), "w", encoding="utf-8") as wrapper:
+            wrapper_name = "gradlew.bat" if os.name == "nt" else "gradlew"
+            with open(os.path.join(repo, wrapper_name), "w", encoding="utf-8") as wrapper:
                 wrapper.write("gradle wrapper fixture\n")
             report_dir = os.path.join(repo, "module", "build", "test-results", "test")
             os.makedirs(report_dir)
@@ -752,6 +968,156 @@ class NativeRunnerParserTests(unittest.TestCase):
         evidence = adapter.evidence_from_test_run(code, diagnostics, results)
         self.assertEqual(evidence.outcome, RunOutcome.PASS)
         self.assertEqual(evidence.passed_test_ids, ["FeaturePatchTest::fresh"])
+
+    def test_java_prefers_windows_gradle_batch_wrapper(self):
+        adapter = JavaAdapter()
+        with tempfile.TemporaryDirectory() as repo:
+            with open(os.path.join(repo, "build.gradle"), "w", encoding="utf-8") as gradle:
+                gradle.write("plugins { id 'java' }\n")
+            shell_wrapper = os.path.join(repo, "gradlew")
+            batch_wrapper = os.path.join(repo, "gradlew.bat")
+            for wrapper in (shell_wrapper, batch_wrapper):
+                with open(wrapper, "w", encoding="utf-8") as stream:
+                    stream.write("wrapper fixture\n")
+            command_used = []
+
+            def fake_run(command, **kwargs):
+                command_used.extend(command)
+                report_dir = os.path.join(
+                    repo, "build", "test-results", "test"
+                )
+                os.makedirs(report_dir, exist_ok=True)
+                with open(
+                    os.path.join(report_dir, "TEST-FeaturePatchTest.xml"),
+                    "w",
+                    encoding="utf-8",
+                ) as report:
+                    report.write(
+                        '<testsuite tests="1"><testcase classname="FeaturePatchTest" '
+                        'name="fresh"/></testsuite>'
+                    )
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with (
+                patch("src.languages.java.os.name", "nt"),
+                patch("src.languages.java.shutil.which", return_value=None),
+                patch("src.languages.java.subprocess.run", side_effect=fake_run),
+            ):
+                code, diagnostics, results = adapter.run_tests(repo)
+
+        self.assertEqual(code, 0, diagnostics)
+        self.assertEqual(command_used[0], batch_wrapper)
+        self.assertNotEqual(command_used[0], shell_wrapper)
+        self.assertEqual(results["FeaturePatchTest::fresh"], "passed")
+
+
+class NativeThreeScenarioFixtureTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js toolchain is unavailable.")
+    def test_typescript_node_repository_runs_baseline_f2p_and_p2p(self):
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, "src"))
+            os.makedirs(os.path.join(repo, "tests"))
+            with open(os.path.join(repo, "package.json"), "w", encoding="utf-8") as package:
+                json.dump({"name": "node-fixture", "type": "module"}, package)
+            with open(os.path.join(repo, "src", "math.ts"), "w", encoding="utf-8") as source:
+                source.write(
+                    "export function add(a: number, b: number): number { return a + b; }\n"
+                    "export function subtract(a: number, b: number): number { return a + b; }\n"
+                )
+            with open(os.path.join(repo, "tests", "math.test.ts"), "w", encoding="utf-8") as test:
+                test.write(
+                    'import { test } from "node:test";\n'
+                    'import assert from "node:assert/strict";\n'
+                    'import { add } from "../src/math.ts";\n'
+                    'test("addition remains stable", () => assert.equal(add(1, 2), 3));\n'
+                )
+
+            solution = (
+                "--- a/src/math.ts\n"
+                "+++ b/src/math.ts\n"
+                "@@ -1,2 +1,2 @@\n"
+                " export function add(a: number, b: number): number { return a + b; }\n"
+                "-export function subtract(a: number, b: number): number { return a + b; }\n"
+                "+export function subtract(a: number, b: number): number { return a - b; }\n"
+            )
+            generated_test = (
+                'import { test } from "node:test";\n'
+                'import assert from "node:assert/strict";\n'
+                'import { subtract } from "../src/math.ts";\n'
+                'test("subtracts values", () => assert.equal(subtract(5, 2), 3));\n'
+            )
+            result = SandboxVerifier(repo, timeout=30).verify(solution, generated_test)
+
+        self.assertEqual(result.step1_evidence.outcome, RunOutcome.PASS, result.logs)
+        self.assertEqual(result.step1_evidence.executed_count, 1)
+        self.assertEqual(result.step2_evidence.outcome, RunOutcome.FAIL, result.logs)
+        self.assertEqual(result.step2_evidence.failed_count, 1)
+        self.assertIn("subtracts values", result.step2_evidence.failed_test_ids[0])
+        self.assertEqual(result.step3_evidence.outcome, RunOutcome.PASS, result.logs)
+        self.assertTrue(any("subtracts values" in test_id for test_id in result.fail_to_pass))
+        self.assertTrue(any("addition remains stable" in test_id for test_id in result.pass_to_pass))
+        self.assertEqual(result.step3_evidence.executed_count, 2)
+        self.assertTrue(result.is_valid, result.to_dict())
+
+    @unittest.skipUnless(shutil.which("g++") or shutil.which("clang++"), "C++ compiler is unavailable.")
+    def test_cpp_direct_repository_runs_baseline_f2p_and_p2p(self):
+        with tempfile.TemporaryDirectory() as repo:
+            include_dir = os.path.join(repo, "include")
+            source_dir = os.path.join(repo, "src")
+            test_dir = os.path.join(repo, "tests")
+            for directory in (include_dir, source_dir, test_dir):
+                os.makedirs(directory)
+            with open(os.path.join(include_dir, "math.h"), "w", encoding="utf-8") as header:
+                header.write("int add(int lhs, int rhs);\nint subtract(int lhs, int rhs);\n")
+            with open(os.path.join(source_dir, "math.cpp"), "w", encoding="utf-8") as source:
+                source.write(
+                    '#include "math.h"\n'
+                    "int add(int lhs, int rhs) { return lhs + rhs; }\n"
+                    "int subtract(int lhs, int rhs) { return lhs + rhs; }\n"
+                )
+            with open(os.path.join(test_dir, "test_existing.cpp"), "w", encoding="utf-8") as test:
+                test.write(
+                    '#include "math.h"\n'
+                    "#include <cassert>\n"
+                    "int main() { assert(add(1, 2) == 3); return 0; }\n"
+                )
+
+            solution = (
+                "--- a/src/math.cpp\n"
+                "+++ b/src/math.cpp\n"
+                "@@ -2,2 +2,2 @@\n"
+                " int add(int lhs, int rhs) { return lhs + rhs; }\n"
+                "-int subtract(int lhs, int rhs) { return lhs + rhs; }\n"
+                "+int subtract(int lhs, int rhs) { return lhs - rhs; }\n"
+            )
+            generated_test = (
+                '#include "math.h"\n'
+                "#include <cassert>\n"
+                "#include <iostream>\n"
+                "int main() {\n"
+                '    if (subtract(5, 2) != 3) { std::cerr << "subtraction mismatch"; return 1; }\n'
+                "    return 0;\n"
+                "}\n"
+            )
+            result = SandboxVerifier(repo, timeout=30, language="cpp").verify(
+                solution, generated_test
+            )
+
+        self.assertEqual(result.step1_evidence.outcome, RunOutcome.PASS, result.logs)
+        self.assertEqual(result.step1_evidence.executed_count, 1)
+        self.assertEqual(result.step2_evidence.outcome, RunOutcome.FAIL, result.logs)
+        self.assertEqual(result.step2_evidence.failed_count, 1)
+        self.assertIn(
+            "FAILED factory_feature_test::run:",
+            result.step2_evidence.diagnostics,
+        )
+        self.assertIn("subtraction mismatch", result.step2_evidence.diagnostics)
+        self.assertEqual(result.step3_evidence.outcome, RunOutcome.PASS, result.logs)
+        self.assertEqual(result.step2_evidence.failed_test_ids, ["factory_feature_test::run"])
+        self.assertEqual(result.fail_to_pass, ["factory_feature_test::run"])
+        self.assertEqual(result.pass_to_pass, ["existing_cpp_0::run"])
+        self.assertEqual(result.step3_evidence.executed_count, 2)
+        self.assertTrue(result.is_valid, result.to_dict())
 
 
 class TypeScriptSandboxWindowsTests(unittest.TestCase):
@@ -1243,7 +1609,10 @@ class VerificationResultIntegrityTests(unittest.TestCase):
         result = self._result(
             {self.generated_id: "failed"},
             [self.generated_id],
-            {self.generated_id: "passed"},
+            {
+                self.generated_id: "passed",
+                "tests.test_existing::test_ok": "passed",
+            },
         )
         for evidence_name in (
             "step1_evidence",
@@ -1319,9 +1688,20 @@ class VerificationResultIntegrityTests(unittest.TestCase):
         result = self._result(
             {self.generated_id: "failed"},
             [self.generated_id],
-            {self.generated_id: "passed"},
+            {
+                self.generated_id: "passed",
+                "tests.test_existing::test_ok": "passed",
+            },
         )
         self.assertTrue(result.is_valid)
+
+    def test_step_three_must_preserve_every_passing_baseline_test(self):
+        result = self._result(
+            {self.generated_id: "failed"},
+            [self.generated_id],
+            {self.generated_id: "passed"},
+        )
+        self.assertFalse(result.is_valid)
 
 
 if __name__ == "__main__":

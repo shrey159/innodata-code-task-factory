@@ -183,8 +183,18 @@ class VerificationResult:
 
         step2_statuses = canonical_statuses(self.step2_evidence)
         step3_statuses = canonical_statuses(self.step3_evidence)
-        if step2_statuses is None or step3_statuses is None:
+        baseline_statuses = canonical_statuses(self.step1_evidence)
+        if (
+            baseline_statuses is None
+            or step2_statuses is None
+            or step3_statuses is None
+        ):
             return False
+        baseline_passing_ids = {
+            test_id
+            for test_id, status in baseline_statuses.items()
+            if status == "passed"
+        }
 
         red_ids = []
         for test_id in self.step2_failed_test_ids:
@@ -213,6 +223,10 @@ class VerificationResult:
             and all(step2_statuses.get(test_id) == "failed" for test_id in red_ids)
             and self.step3_evidence.outcome == TestRunOutcome.PASS
             and all(step3_statuses.get(test_id) == "passed" for test_id in red_ids)
+            and all(
+                step3_statuses.get(test_id) == "passed"
+                for test_id in baseline_passing_ids
+            )
         )
 
     def to_dict(self, max_log_chars: int = 2000) -> Dict[str, object]:
@@ -445,19 +459,35 @@ class SandboxVerifier:
                 result.step3_evidence = after_evidence
                 result.logs["step3_positive_check"] = after_evidence.diagnostics
 
-                passed_after = set(after_evidence.passed_test_ids)
-                result.fail_to_pass = sorted(
-                    set(result.step2_failed_test_ids).intersection(passed_after)
-                )
+                canonical_statuses = {
+                    self.adapter.canonical_test_id(test_id): status
+                    for test_id, status in after_evidence.test_results.items()
+                }
+                passed_after = {
+                    test_id
+                    for test_id, status in canonical_statuses.items()
+                    if status == "passed"
+                }
+                baseline_passing = {
+                    self.adapter.canonical_test_id(test_id)
+                    for test_id, status in base_evidence.test_results.items()
+                    if status == "passed"
+                }
+                step2_failed_ids = {
+                    self.adapter.canonical_test_id(test_id)
+                    for test_id in result.step2_failed_test_ids
+                }
+                result.fail_to_pass = sorted(step2_failed_ids.intersection(passed_after))
                 result.pass_to_pass = sorted(
-                    t for t in passed_after
-                    if not self.adapter.is_new_test(t)
-                    and base_evidence.test_results.get(t) == "passed"
+                    test_id
+                    for test_id in baseline_passing.intersection(passed_after)
+                    if not self.adapter.is_new_test(test_id)
                 )
                 result.step3_positive_pass = (
                     after_evidence.outcome == TestRunOutcome.PASS
                     and bool(result.step2_failed_test_ids)
-                    and set(result.step2_failed_test_ids).issubset(passed_after)
+                    and step2_failed_ids.issubset(passed_after)
+                    and baseline_passing.issubset(passed_after)
                 )
             else:
                 result.logs["step3_positive_check"] = f"Patch failed to apply: {patch_out}"

@@ -957,7 +957,11 @@ class TypeScriptAdapter(BaseLanguageAdapter):
         os.close(fd)
         runner_args = ["--json", f"--outputFile={json_path}"]
         if target_test:
-            rel_t = os.path.relpath(target_test, work_dir) if os.path.isabs(target_test) else target_test
+            rel_t = (
+                os.path.relpath(target_test, work_dir)
+                if os.path.isabs(target_test)
+                else target_test
+            ).replace("\\", "/")
             runner_args.append(rel_t)
         try:
             cmd = self._runner_command(jest_bin, runner_args)
@@ -992,7 +996,7 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                 if not suite_name:
                     parsed.report_error = "Jest JSON report contains a suite without an identity."
                     continue
-                relative_suite = os.path.relpath(suite_name, work_dir)
+                relative_suite = os.path.relpath(suite_name, work_dir).replace("\\", "/")
                 for assertion in suite.get("assertionResults") or []:
                     assertion_name = str(
                         assertion.get("fullName") or assertion.get("title") or ""
@@ -1012,6 +1016,16 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                         "todo": "skipped",
                     }.get(raw_status, "error")
                     parsed[test_id] = status
+                    if status == "failed":
+                        messages = assertion.get("failureMessages") or []
+                        if isinstance(messages, list):
+                            detail = "\n".join(
+                                str(message).strip()
+                                for message in messages
+                                if str(message).strip()
+                            )
+                            if detail:
+                                parsed.failure_details[test_id] = detail
             if parsed.discovered_count is None:
                 parsed.discovered_count = len(parsed)
             elif parsed.discovered_count != len(parsed):
@@ -1055,7 +1069,7 @@ class TypeScriptAdapter(BaseLanguageAdapter):
         import_arg = (
             f'data:text/javascript,import {{ register }} from "node:module"; '
             f'import {{ pathToFileURL }} from "node:url"; '
-            f'register({json.dumps(hook_path)}, pathToFileURL("./"));'
+            f'register(pathToFileURL({json.dumps(hook_path)}), pathToFileURL("./"));'
         )
 
         cmd = [
@@ -1083,7 +1097,11 @@ class TypeScriptAdapter(BaseLanguageAdapter):
             prefixed.no_tests_found = raw_results.no_tests_found
             for k, v in raw_results.items():
                 name = k.split("::", 1)[-1] if "::" in k else k
-                prefixed[f"{prefix}::{name}"] = v
+                test_id = f"{prefix}::{name}"
+                prefixed[test_id] = v
+                detail = raw_results.failure_details.get(k)
+                if detail:
+                    prefixed.failure_details[test_id] = detail
             return res.returncode, out, prefixed
         except subprocess.TimeoutExpired:
             return -1, f"Node test execution timed out after {timeout} seconds.", {}
@@ -1249,6 +1267,9 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                     c1 = 0
                 r1 = clean_r1
             combined_results.update(r1)
+            combined_results.failure_details.update(
+                getattr(r1, "failure_details", {})
+            )
             r1_count = getattr(r1, "discovered_count", None)
             combined_results.discovered_count += len(r1) if r1_count is None else r1_count
             combined_results.report_error = combined_results.report_error or getattr(r1, "report_error", None)
@@ -1262,6 +1283,9 @@ class TypeScriptAdapter(BaseLanguageAdapter):
         if has_new:
             c2, o2, r2 = self._run_node_test_single(work_dir, node_bin, [new_rel], new_rel, timeout)
             combined_results.update(r2)
+            combined_results.failure_details.update(
+                getattr(r2, "failure_details", {})
+            )
             r2_count = getattr(r2, "discovered_count", None)
             combined_results.discovered_count += len(r2) if r2_count is None else r2_count
             combined_results.report_error = combined_results.report_error or getattr(r2, "report_error", None)

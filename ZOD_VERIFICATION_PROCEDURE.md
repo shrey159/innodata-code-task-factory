@@ -1,6 +1,6 @@
 # Future Zod End-to-End Verification Procedure
 
-**Prerequisite:** This procedure must be run in an environment where `nub install` succeeds (Nub 0.8.3 tarball download transport working). Do NOT execute until Nub dependency installation is resolved.
+**Prerequisites:** Run in an environment where `nub install` succeeds. Zod's tests also require generated package outputs, so run `nub run build` before the baseline. The factory currently invokes Vitest directly and does not run the repository's build script automatically.
 
 **Branch:** `fix/zod-e2e-verification`
 
@@ -80,10 +80,11 @@ Should only show the local `node_modules\.bin\vitest` (or nothing if not on PATH
 
 ```cmd
 cd /d C:\Users\LENOVO\m21\innodata-code-task-factory\repos\colinhacks__zod
+nub run build
 nub exec --node vitest run
 ```
 
-Expected: exit code 0, all upstream tests pass (205+ tests across packages/zod/src/v3/tests/ and packages/zod/src/v4/).
+Expected: exit code 0 and all upstream tests pass. Treat missing/stale build output, Windows path-resolution errors, timeouts, or missing test dependencies as failures; do not filter them or raise test timeouts to force a pass.
 
 Record: test count, duration, exit code.
 
@@ -193,12 +194,8 @@ Expected:
 
 ---
 
-## Zod Status Labels
+## Latest Recorded Zod Result
 
-| Condition | Label |
-|-----------|-------|
-| Nub install fails (current environment) | BLOCKED |
-| Nub install succeeds, all 3 steps pass | PASSED |
-| Nub install succeeds, any step fails | FAILED |
+The latest recorded real-factory report is `FAILED_VERIFICATION`: baseline had 8,423 passed and 20 failed; the generated regression failed before the patch; the positive run had 8,469 passed, 16 failed, and 2 skipped; only 8,399 of the 8,423 baseline-passing IDs matched. Packaging correctly rejected the result. Diagnostics included missing/stale build outputs, Windows absolute-path resolution failures, timeouts, and `attw` availability errors. This is not evidence that Zod is verified; rerun the complete workflow after resolving the reported issues.
 
-**Current status: BLOCKED** — Nub 0.8.3 tarball download transport fails on this machine ("HTTP response-body decoding errors" on binary packages like `@esbuild/win32-x64`). Direct `curl` to registry.npmjs.org works, confirming the issue is Nub-specific, not network-related.
+**Status: NOT VERIFIED.** Nub dependency installation has succeeded in a temporary checkout, but successful installation alone does not establish baseline, fail-to-pass, pass-to-pass, or packaging success.

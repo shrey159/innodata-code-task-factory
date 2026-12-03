@@ -166,6 +166,7 @@ class GoAdapter(BaseLanguageAdapter):
         results = TestResultMap()
         parse_errors = 0
         build_failures = 0
+        test_output: Dict[str, List[str]] = {}
         for line in output.splitlines():
             try:
                 event = json.loads(line)
@@ -178,14 +179,22 @@ class GoAdapter(BaseLanguageAdapter):
                 build_failures += 1
                 continue
             test_name = event.get("Test")
+            package = event.get("Package", "pkg")
+            if action == "output" and test_name:
+                text = event.get("Output")
+                if isinstance(text, str) and text:
+                    test_id = f"{package}::{test_name}"
+                    test_output.setdefault(test_id, []).append(text.rstrip("\r\n"))
             if test_name and action in ("pass", "fail", "skip"):
-                package = event.get("Package", "pkg")
                 status = {
                     "pass": "passed",
                     "fail": "failed",
                     "skip": "skipped",
                 }[action]
                 results[f"{package}::{test_name}"] = status
+        for test_id, status in results.items():
+            if status == "failed" and test_output.get(test_id):
+                results.failure_details[test_id] = "\n".join(test_output[test_id])
         results.discovered_count = len(results)
         errors = []
         if parse_errors:

@@ -73,12 +73,14 @@ To prevent repetitive, trivial tasks (e.g. changing text or button colors), our 
 3. **State Mutation & Concurrency Bug Fix:** Fixes edge-case data corruption in shared collections.
 4. **Algorithmic Refactor & Optimization:** Improves runtime complexity while preserving full backward compatibility.
 
-### 4. Polyglot Multi-Language & Real-World Repository Support
-The factory natively supports polyglot codebases beyond synthetic toys. Tested and proven end-to-end on real, production open-source repositories:
-- 🐍 **Python (`pytest`):** Validated on [`pallets/click`](https://github.com/pallets/click) with `src/`-layout packaging and rich test fixtures.
-- ⚡ **TypeScript / JavaScript (`vitest` / Node `test` runner):** Validated on [`colinhacks/zod`](https://github.com/colinhacks/zod) with monorepo workspace package resolution, `--experimental-transform-types` enum support, and ambient dependency fallback.
-- ⚙️ **C++ (`cmake` & `ctest`):** Validated on [`open-source-parsers/jsoncpp`](https://github.com/open-source-parsers/jsoncpp) with header-guard-scoped symbol injection avoiding multi-translation-unit redefinition errors.
-- ☕ **Java (`maven` / `gradle`), 🦀 Rust (`cargo`), 🐹 Go (`go test`):** Supported via pluggable language adapter strategies (`src/languages/`).
+### 4. Registered Language Adapters & Verification Evidence
+The registry currently contains six adapters: **Python**, **TypeScript** (also used for JavaScript aliases), **C++**, **Go**, **Rust**, and **Java**. Registration and runner/parser unit tests do not by themselves establish end-to-end repository support.
+
+The checked-in three-scenario verifier fixtures exercise Python with `pytest`, TypeScript with Node's native test runner, and C++'s direct compiler path. A local cross-language audit also completed the verifier-and-packager baseline → fail-to-pass → pass-to-pass workflow on synthetic temporary projects for all six adapters, including CMake/CTest, Go modules, Cargo, Maven, and TypeScript with Vitest and Jest. The Java Maven check used a two-module reactor. These audit fixtures were not production repositories and are not checked-in end-to-end tests, so they do not establish support for arbitrary real-world repositories.
+
+The Java Gradle workflow and Docker execution remain unverified in this environment. Docker was unavailable, and a Gradle distribution could not be reached. Existing Docker tests validate command construction and report handling with mocks; they do not prove Docker execution. Package-manager execution beyond npm was not end-to-end tested.
+
+Earlier claims in this README about validation on real Click, Zod, and JsonCpp repositories should be treated as unverified by the checked-in tests until reproducible real-repository runs are added.
 
 ### 5. Multi-Model Benchmark Evaluator & Live Dashboard
 - **Frontier AI Benchmark Harness (`run_benchmark.py`):** Automatically evaluates models (Claude 3.5 Sonnet, GPT-4o, Gemini 2.0 Flash) on generated task packages to report Pass@1 metrics and generate markdown/JSON leaderboards.

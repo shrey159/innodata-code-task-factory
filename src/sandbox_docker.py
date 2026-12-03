@@ -114,7 +114,7 @@ class DockerSandboxRunner:
                     "cmake -S . -B _factory_build && "
                     f"cmake --build _factory_build -j {bld_tgt} && "
                     f"ctest --test-dir _factory_build --output-on-failure "
-                    f"--output-junit={junit_rel} {flt}"
+                    f"--output-junit {junit_rel} {flt}"
                 ).strip()
             production_sources, test_sources = cls._cpp_source_groups(
                 work_dir, adapter
