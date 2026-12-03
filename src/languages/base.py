@@ -41,8 +41,7 @@ class TestResultMap(dict):
         self.report_warnings: List[str] = []
         self.report_present = False
         self.no_tests_found = False
-        #added a dir to log self test traces 
-        self.failure_details: Dict[str, str] = {} 
+        self.failure_details: Dict[str, str] = {}
 
 @dataclass
 class TestRunEvidence:
@@ -200,10 +199,10 @@ def parse_junit_xml(
                 break
         if status == "passed" and (case.get("status") or "").lower() in ("fail", "failed", "error"):
             status = "failed"
-        results[test_id] = status
-        if detail_text:
-            results.failure_details[test_id] = detail_text
-
+        if test_id:
+            results[test_id] = status
+            if detail_text:
+                results.failure_details[test_id] = detail_text
     if duplicate_occurrences:
         results.report_warnings.append(
             f"Preserved {duplicate_occurrences} repeated Vitest testcase identities "

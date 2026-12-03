@@ -488,9 +488,10 @@ class PythonAdapter(BaseLanguageAdapter):
     def get_environment_metadata(
         self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None
     ) -> Dict[str, Any]:
+        target = (test_relpath or self.test_file_relpath).replace("\\", "/")
         env_meta: Dict[str, Any] = {
             "python_version": manifest.get("requires_python", ">=3.9"),
-            "test_command": f"pytest {test_relpath}" if test_relpath else "pytest tests/test_feature_patch.py",
+            "test_command": f"pytest {target}",
         }
         if manifest.get("src_layout"):
             env_meta["pythonpath"] = "src"

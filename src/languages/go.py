@@ -214,7 +214,9 @@ class GoAdapter(BaseLanguageAdapter):
     def get_leakage_regexes(self) -> List[re.Pattern]:
         return [re.compile(r"\b[a-zA-Z0-9_\-./]+\.go:\d+(?::\d+)?\b", re.IGNORECASE)]
 
-    def get_environment_metadata(self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None) -> Dict[str, Any]:
+    def get_environment_metadata(
+        self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None
+    ) -> Dict[str, Any]:
         return {
             "go_version": manifest.get("go_version", ">=1.21"),
             "test_command": "go test ./...",

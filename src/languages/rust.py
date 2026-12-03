@@ -208,7 +208,9 @@ class RustAdapter(BaseLanguageAdapter):
     def get_leakage_regexes(self) -> List[re.Pattern]:
         return [re.compile(r"\b[a-zA-Z0-9_\-./]+\.rs:\d+(?::\d+)?\b", re.IGNORECASE)]
 
-    def get_environment_metadata(self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None) -> Dict[str, Any]:
+    def get_environment_metadata(
+        self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None
+    ) -> Dict[str, Any]:
         return {
             "rust_edition": manifest.get("edition", "2021"),
             "test_command": "cargo test --test test_feature_patch",

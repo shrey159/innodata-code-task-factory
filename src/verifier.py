@@ -377,7 +377,24 @@ class SandboxVerifier:
             "sandbox": self.sandbox,
         }
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        prev_target = getattr(self.adapter, "_active_target_file", None)
+        self.adapter._active_target_file = target_file
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                return self._verify_in_tempdir(
+                    temp_dir, result, solution_diff, test_code, target_file
+                )
+        finally:
+            self.adapter._active_target_file = prev_target
+
+    def _verify_in_tempdir(
+        self,
+        temp_dir: str,
+        result: VerificationResult,
+        solution_diff: str,
+        test_code: str,
+        target_file: Optional[str],
+    ) -> VerificationResult:
             # Step 1: Baseline (original repo + existing tests -> PASS)
             try:
                 base_dir = self._fresh_copy(temp_dir, "step1_baseline")
@@ -443,7 +460,18 @@ class SandboxVerifier:
                 self.adapter.write_test_file(pos_dir, test_code, target_file=target_file)
                 after_evidence = self._execute_tests_detailed(pos_dir)
                 result.step3_evidence = after_evidence
-                result.logs["step3_positive_check"] = after_evidence.diagnostics
+
+                failure_details = getattr(after_evidence.test_results, "failure_details", {})
+                failing_details: List[str] = [
+                    f"[{t}] {detail}"
+                    for t, detail in failure_details.items()
+                    if self.adapter.is_new_test(t)
+                    and after_evidence.test_results.get(t) in ("failed", "error")
+                ]
+                step3_log = after_evidence.diagnostics
+                if failing_details:
+                    step3_log += "\n\n=== Assertion Failure Details ===\n" + "\n\n".join(failing_details)
+                result.logs["step3_positive_check"] = step3_log
 
                 passed_after = set(after_evidence.passed_test_ids)
                 result.fail_to_pass = sorted(
@@ -463,7 +491,7 @@ class SandboxVerifier:
                 result.logs["step3_positive_check"] = f"Patch failed to apply: {patch_out}"
                 result.step3_positive_pass = False
 
-        return result
+            return result
 
     # ---- backward-compatible test execution helpers ------------------------
 

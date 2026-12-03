@@ -1612,18 +1612,45 @@ def _build_append_diff(target_file: str, added_lines: List[str], prompt_str: str
     return f"--- /dev/null\n+++ b/{target_file}\n@@ -0,0 +1,{len(added_lines)} @@\n{body}\n"
 
 
+def _is_zod_repo(target_file: str, prompt_str: str = "") -> bool:
+    """Detect whether we are targeting a Zod monorepo source file."""
+    path_lower = str(target_file or "").lower()
+    prompt_lower = str(prompt_str or "").lower()
+    return (
+        "packages/zod" in path_lower
+        or "colinhacks/zod" in prompt_lower
+        or "zod" in path_lower
+        or "zod" in prompt_lower[:200]
+    )
+
+
 def _generate_mock_ts_diff(target_file: str, target_cls: str, archetype: str, prompt_str: str = "") -> str:
     """Generate a valid TypeScript unified git diff patch for mock mode."""
     target_file = str(target_file).strip() if target_file else "src/index.ts"
-    added = [
-        "",
-        "export function validateFactoryState(input: string): boolean {",
-        '  if (typeof input !== "string" || !input.trim()) {',
-        '    throw new Error("Invalid input");',
-        "  }",
-        "  return true;",
-        "}",
-    ]
+
+    # Zod monorepo: generate a self-contained implementation that does NOT import the
+    # zod package (which may not be installed in the sandbox).  The function mirrors the
+    # existing stringSchema pattern already present in the repo.
+    if _is_zod_repo(target_file, prompt_str):
+        added = [
+            "",
+            "export function nonBlankString(input: unknown): string {",
+            "  if (typeof input !== 'string' || !input.trim()) {",
+            "    throw new Error('Expected non-blank string, got: ' + JSON.stringify(input));",
+            "  }",
+            "  return input.trim();",
+            "}",
+        ]
+    else:
+        added = [
+            "",
+            "export function validateFactoryState(input: string): boolean {",
+            '  if (typeof input !== "string" || !input.trim()) {',
+            '    throw new Error("Invalid input");',
+            "  }",
+            "  return true;",
+            "}",
+        ]
     return _build_append_diff(target_file, added, prompt_str=prompt_str)
 
 
@@ -1646,6 +1673,37 @@ def _has_vitest_installed(target_file: str) -> bool:
 def _generate_mock_ts_test(target_file: str, target_cls: str, archetype: str, prompt_str: str = "") -> str:
     """Generate a valid TypeScript test file for mock mode."""
     target_file = str(target_file).strip() if target_file else "src/index.ts"
+
+    # Zod monorepo: generate a direct-call test for nonBlankString.
+    # The implementation is a plain function (not a schema factory) so we call it directly.
+    if _is_zod_repo(target_file, prompt_str):
+        # Import path relative to tests/test_feature_patch.test.ts → ../packages/zod/src/...
+        rel_import = "../" + target_file.lstrip("./")
+        if "vitest" in (prompt_str or "").lower() and _has_vitest_installed(target_file):
+            return (
+                f'import {{ test, expect }} from "vitest";\n'
+                f'import {{ nonBlankString }} from "{rel_import}";\n\n'
+                f'test("nonBlankString trims nonblank strings and rejects blank or non-string values", () => {{\n'
+                f'  expect(nonBlankString("  hello  ")).toBe("hello");\n'
+                f'  expect(nonBlankString("hi")).toBe("hi");\n'
+                f'  expect(() => nonBlankString("   ")).toThrow();\n'
+                f'  expect(() => nonBlankString("")).toThrow();\n'
+                f'  expect(() => nonBlankString(123 as any)).toThrow();\n'
+                f'}});\n'
+            )
+        return (
+            f'import test from "node:test";\n'
+            f'import assert from "node:assert/strict";\n'
+            f'import {{ nonBlankString }} from "{rel_import}";\n\n'
+            f'test("nonBlankString trims nonblank strings and rejects blank or non-string values", async () => {{\n'
+            f'  assert.strictEqual(nonBlankString("  hello  "), "hello");\n'
+            f'  assert.strictEqual(nonBlankString("hi"), "hi");\n'
+            f'  assert.throws(() => nonBlankString("   "));\n'
+            f'  assert.throws(() => nonBlankString(""));\n'
+            f'  assert.throws(() => nonBlankString(123 as any));\n'
+            f'}});\n'
+        )
+
     rel_import = "../" + target_file.lstrip("./")
     if "vitest" in (prompt_str or "").lower() and _has_vitest_installed(target_file):
         return (
@@ -1816,10 +1874,26 @@ def _generate_mock_zod_test(
     repository_hint: str,
 ) -> str:
     source_path, _ = _read_mock_profile_target(target_file, repository_hint)
-    module_path = "../src/v4/classic/external.ts"
+    norm_target = target_file.replace("\\", "/").lstrip("./")
+    abs_source = os.path.abspath(source_path).replace("\\", "/")
+    repo_root = (
+        abs_source[: -len(norm_target)].rstrip("/")
+        if abs_source.endswith(norm_target)
+        else ""
+    )
+    from src.languages.typescript import TypeScriptAdapter
+
+    test_rel = TypeScriptAdapter().generated_test_relpath(
+        repo_root or None, target_file=target_file
+    ).replace("\\", "/")
+    test_dir = os.path.dirname(test_rel) or "."
+    module_path = os.path.relpath(
+        "packages/zod/src/v4/classic/external.ts", test_dir
+    ).replace("\\", "/")
     if _has_local_vitest(source_path):
+        vitest_module_path = re.sub(r"\.ts$", ".js", module_path)
         return f"""import {{ expect, test }} from "vitest";
-import * as schemas from "{module_path}";
+import * as schemas from "{vitest_module_path}";
 
 test("nonBlankString trims nonblank strings and rejects blank or non-string values", () => {{
   type Factory = () => {{ safeParse(value: unknown): {{ success: boolean; data?: unknown }} }};

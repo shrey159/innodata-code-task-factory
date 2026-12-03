@@ -720,6 +720,16 @@ class TestOpenAIProvider(unittest.TestCase):
 class TestRetryLogic(unittest.TestCase):
     """Test transient retry logic with exponential backoff on HTTP 429 and timeouts."""
 
+    def setUp(self):
+        self.orig_gemini_key = Config.GEMINI_API_KEY
+        self.orig_openai_key = Config.OPENAI_API_KEY
+        self.orig_openai_base_url = Config.OPENAI_BASE_URL
+
+    def tearDown(self):
+        Config.GEMINI_API_KEY = self.orig_gemini_key
+        Config.OPENAI_API_KEY = self.orig_openai_key
+        Config.OPENAI_BASE_URL = self.orig_openai_base_url
+
     def test_is_transient_error_detection(self):
         # HTTP 429 rate limit
         e_429 = Exception("Resource has been exhausted (e.g. check quota) 429 Too Many Requests")

@@ -243,7 +243,9 @@ class JavaAdapter(BaseLanguageAdapter):
     def get_leakage_regexes(self) -> List[re.Pattern]:
         return [re.compile(r"\b[a-zA-Z0-9_\-./]+\.java:\d+(?::\d+)?\b", re.IGNORECASE)]
 
-    def get_environment_metadata(self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None) -> Dict[str, Any]:
+    def get_environment_metadata(
+        self, repo_path: str, manifest: Dict[str, Any], test_relpath: Optional[str] = None
+    ) -> Dict[str, Any]:
         cmd = "mvn test -Dtest=FeaturePatchTest" if manifest.get("build_tool") == "maven" else "./gradlew test --tests FeaturePatchTest"
         return {
             "java_version": manifest.get("java_version", ">=17"),

@@ -633,6 +633,40 @@ class TypeScriptAdapter(BaseLanguageAdapter):
             return self._run_jest(work_dir, jest_bin, target_test, timeout)
         return self._run_node_test(work_dir, target_test, timeout)
 
+    def _is_monorepo_vitest(self, work_dir: str) -> bool:
+        """Return True if the root vitest.config uses `projects:` (monorepo multi-package setup)."""
+        for cfg in ("vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"):
+            cfg_path = os.path.join(work_dir, cfg)
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                    if "projects:" in content or '"projects"' in content or "'projects'" in content:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _monorepo_project_name(self, work_dir: str) -> Optional[str]:
+        """Return the Vitest project name (package.json name) for the active target file."""
+        target_file = getattr(self, "_active_target_file", None)
+        if not target_file:
+            return None
+        pkg_rel = self._workspace_package_for_file(work_dir, target_file)
+        if not pkg_rel:
+            return None
+        pkg_json = os.path.join(work_dir, pkg_rel, "package.json")
+        if os.path.isfile(pkg_json):
+            try:
+                with open(pkg_json, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                name = data.get("name")
+                if isinstance(name, str) and name.strip():
+                    return name.strip()
+            except Exception:
+                pass
+        return None
+
     @staticmethod
     def _runner_missing_diagnostic(runner: str, configured_runner: Optional[str]) -> str:
         return (
@@ -739,6 +773,7 @@ class TypeScriptAdapter(BaseLanguageAdapter):
         vitest_bin: str,
         target_test: Optional[str],
         timeout: int,
+        _no_typecheck: bool = False,
     ) -> Tuple[int, str, Dict[str, str]]:
         report_paths: List[str] = []
 
@@ -749,11 +784,23 @@ class TypeScriptAdapter(BaseLanguageAdapter):
             return path
 
         active_report_path = create_report_path()
+        # For baseline runs (target_test=None) on monorepo projects with typecheck enabled,
+        # pass --no-typecheck to prevent tsc from scanning all packages and timing out.
+        is_baseline = target_test is None
+        is_monorepo = self._is_monorepo_vitest(work_dir)
+        no_typecheck = _no_typecheck or (is_baseline and is_monorepo)
+
         runner_args = [
             "run", "--typecheck=false",
             "--reporter=junit",
             f"--outputFile={active_report_path}",
         ]
+        if no_typecheck:
+            runner_args.append("--typecheck.enabled=false")
+        if is_baseline and is_monorepo:
+            project_name = self._monorepo_project_name(work_dir)
+            if project_name:
+                runner_args.extend(["--project", project_name])
         rel_t = None
         if target_test:
             rel_t = (
@@ -797,7 +844,6 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                 vitest_compatibility=True,
             )
 
-
             # Monorepo Vitest configs using `projects` / custom `include` can skip root `tests/`
             no_tests_reported = (
                 "No test files found" in out
@@ -830,7 +876,7 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                         cf.write(f"export default {{ test: {{ include: [{json.dumps(rel_t)}] }} }};\n")
                 active_report_path = create_report_path()
                 retry_args = [
-                    "run", "--typecheck=false", "--config", tmp_cfg,
+                    "run", "--typecheck.enabled=false", "--config", tmp_cfg,
                     "--reporter=junit", f"--outputFile={active_report_path}", rel_t,
                 ]
             # if target_test and res.returncode != 0 and no_tests_reported:
@@ -899,7 +945,8 @@ class TypeScriptAdapter(BaseLanguageAdapter):
                 and not any(self.is_new_test(k) for k in parsed)
             ):
                 c2, o2, p2 = self._run_vitest(
-                    work_dir, vitest_bin, generated_tests[0], timeout
+                    work_dir, vitest_bin, generated_tests[0], timeout,
+                    _no_typecheck=True,
                 )
                 parsed_count = (
                     parsed.discovered_count
@@ -931,6 +978,13 @@ class TypeScriptAdapter(BaseLanguageAdapter):
 
             return res.returncode, out, parsed
         except subprocess.TimeoutExpired:
+            # On baseline timeout in a monorepo, retry once with --no-typecheck if not already applied
+            if is_baseline and not no_typecheck:
+                try:
+                    os.remove(xml_path)
+                except OSError:
+                    pass
+                return self._run_vitest(work_dir, vitest_bin, target_test, timeout, _no_typecheck=True)
             return -1, f"Vitest execution timed out after {timeout} seconds.", {}
         except Exception as e:
             return -1, f"Vitest execution failed: {e}", {}
