@@ -23,6 +23,7 @@ from src.config import (
     reset_usage_stats,
 )
 from src.exporter import check_test_mutation_rigor, export_swebench_jsonl
+from src.harbor_packaging import HarborPackager, resolve_harbor_baseline
 from src.languages import LanguageRegistry
 from src.packager import TaskPackager
 from src.repo_loader import bootstrap_environment, resolve_repository
@@ -69,7 +70,10 @@ def main():
     parser.add_argument("--repo-cache", type=str, default="repos", help="Local cache directory for cloned Git URLs")
     parser.add_argument("--update-repo", action="store_true", help="Pull latest changes if repo is cached")
     parser.add_argument("--setup-env", action="store_true", help="Bootstrap isolated repo dependencies (.venv / npm)")
-    parser.add_argument("--output", type=str, default="tasks", help="Output directory for verified task packages")
+    parser.add_argument("--output", help="Package output directory (defaults to tasks or tasks/harbor)")
+    parser.add_argument("--task-format", choices=["swebench", "harbor"], default="swebench",
+                        help="Package format. Harbor runs nop and oracle trials before publishing.")
+    parser.add_argument("--baseline-commit", help="Organizer-approved full SHA for the local Harbor target checkout")
     parser.add_argument("--count", type=int, default=2, help="Number of diverse task packages to generate")
     parser.add_argument("--timeout", type=int, default=90, help="Timeout in seconds per sandbox build/test step")
     parser.add_argument("--sandbox", choices=["local", "docker"], default="local", help="Execution sandbox backend")
@@ -78,17 +82,32 @@ def main():
     parser.add_argument("--export-jsonl", type=str, default="", help="Optional path to export SWE-bench JSONL")
     parser.add_argument("--mock", action="store_true", help="Run in mock mode without consuming API credits")
     args = parser.parse_args()
+    if args.output is None:
+        args.output = os.path.join("tasks", "harbor") if args.task_format == "harbor" else "tasks"
+    harbor = None
+    if args.task_format == "harbor":
+        if args.update_repo or args.export_jsonl:
+            parser.error("Harbor uses a pinned local checkout and produces task directories. Omit --update-repo and --export-jsonl.")
+        if args.count < 1 or args.timeout < 1:
+            parser.error("Harbor requires a positive --count and --timeout.")
+    elif args.baseline_commit:
+        parser.error("--baseline-commit requires --task-format harbor.")
 
     if args.mock:
         Config.LLM_PROVIDER = "mock"
     reset_usage_stats()
 
     try:
-        repo_path, repo_meta = resolve_repository(
-            args.repo,
-            cache_dir=args.repo_cache,
-            update=args.update_repo,
-        )
+        if args.task_format == "harbor":
+            repo_path, repo_meta, approved_language = resolve_harbor_baseline(args.repo, args.baseline_commit)
+            if args.language.strip().lower() != "auto":
+                requested = LanguageRegistry.get_adapter(repo_path, language=args.language)
+                if requested.language_id != approved_language:
+                    raise ValueError(f"Harbor target {repo_meta['repo_name']} requires the {approved_language} adapter.")
+            args.language = approved_language
+            harbor = HarborPackager(args.baseline_commit, timeout=args.timeout)
+        else:
+            repo_path, repo_meta = resolve_repository(args.repo, cache_dir=args.repo_cache, update=args.update_repo)
     except Exception as e:
         print(f"[ERROR] {e}")
         sys.exit(1)
@@ -101,6 +120,8 @@ def main():
             print(f"[Bootstrap] {bootstrap_environment(repo_path, analyzer.language)}")
         except JSBootstrapError as e:
             print(f"[Bootstrap] Setup failed: {e}")
+            if harbor:
+                sys.exit(1)
 
     scan_data = analyzer.scan()
 
@@ -109,6 +130,8 @@ def main():
     print(f" Target Repository : {repo_path}")
     print(f" Detected Language : {analyzer.adapter.display_name} ({scan_data['test_framework']})")
     print(f" Sandbox Mode      : {args.sandbox}")
+    if harbor:
+        print(f" Package Format    : Harbor {harbor.version}")
     if repo_meta.get("commit_hash"):
         print(f" Base Commit       : {repo_meta['commit_hash'][:12]}")
     print(f" LLM Provider      : {Config.LLM_PROVIDER} ({Config.MODEL_NAME})")
@@ -120,8 +143,6 @@ def main():
     print(f" Test Files Found   : {len(scan_data['existing_tests'])}")
     print(f" Target Focus Files : {', '.join(scan_data.get('target_files') or []) or 'None'}")
 
-    # Determined once per batch: the generated acceptance test lands in the
-    # workspace package containing the selected target source file.
     target_files = scan_data.get("target_files") or []
     target_file = target_files[0] if target_files else None
 
@@ -135,12 +156,13 @@ def main():
             adapter=analyzer.adapter,
             sandbox=args.sandbox,
             docker_image=args.docker_image,
+            strict_patch=harbor is not None,
         )
     except RuntimeError as e:
         print(f"[ERROR] {e}")
         sys.exit(1)
 
-    packager = TaskPackager(args.output)
+    packager = TaskPackager(args.output, harbor=harbor)
     variation_ctrl = VariationController()
 
     categories = variation_ctrl.select_category(count=args.count, language=analyzer.language)
@@ -158,6 +180,9 @@ def main():
             # Rotate focus modules across batch tasks for maximum repo coverage
             spec_context = analyzer.get_context_prompt(target_offset=idx - 1)
             coder_context = analyzer.get_targeted_context(target_offset=idx - 1)
+            if harbor:
+                ranked = analyzer._rotated_targets(scan_data, max_files=1, target_offset=idx - 1)
+                target_file = ranked[0] if ranked else None
 
             # Step A: Specification (Tier 1 only - zero line number / implementation leakage)
             print("  -> Generating specification (instruction.md)...")
@@ -290,6 +315,10 @@ def main():
                 print(f"     [Rigor Audit] {rigor['note']}")
 
             task_stage = "packaging"
+            if harbor and (not verification.is_valid or not verification.step1_baseline_pass):
+                print("  -> Harbor package withheld because the factory verification matrix did not pass.")
+                task_results.append((task_id, "FAILED_VERIFICATION"))
+                continue
             package_dir = packager.package(
                 task_id=task_id,
                 repo_name=repo_meta.get("repo_name") or os.path.basename(repo_path),
@@ -304,6 +333,7 @@ def main():
                 rigor_check=rigor,
                 repo_path=repo_path,
                 generated_test_relpath=getattr(verification, "generated_test_relpath", None),
+                target_file=target_file,
             )
             print(f"  -> Packaged into: {package_dir}")
             task_results.append((task_id, task_status))
@@ -335,6 +365,8 @@ def main():
                 f"  -> [{failure_status}] Task {idx} failed during "
                 f"{task_stage}: error_type={type(exc).__name__}"
             )
+            if harbor and task_stage == "packaging":
+                print(f"     {exc}")
             continue
 
     print("\n" + "=" * 65)
@@ -370,6 +402,8 @@ def main():
     print("=" * 65)
 
     valid_count = sum(1 for _, status in task_results if status == "VERIFIED")
+    if harbor and valid_count != args.count:
+        sys.exit(1)
     if args.count and args.count > 0 and valid_count == 0 and len(task_results) > 0:
         sys.exit(1)
 

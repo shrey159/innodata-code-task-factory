@@ -88,6 +88,69 @@ The factory natively supports polyglot codebases beyond synthetic toys. Tested a
 
 ## 📦 Task Package Structure
 
+### Harbor v0.25.x hackathon submissions
+
+Select one approved upstream repository and get its full baseline SHA from the
+hackathon organizers. Harbor mode checks the checkout's origin, HEAD, and clean
+worktree before generation. On Fedora, use Python 3.12 or newer for Harbor and a
+running Linux Docker engine with Compose.
+
+```bash
+uv tool install 'harbor==0.25.0'
+docker info --format '{{.OSType}}'
+docker compose version
+
+repo_url=https://github.com/pallets/click.git
+# Other approved URLs:
+# https://github.com/colinhacks/zod.git
+# https://github.com/open-source-parsers/jsoncpp.git
+baseline_sha='<organizer-approved-full-sha>'
+git clone "$repo_url" repos/harbor-target
+git -C repos/harbor-target checkout --detach "$baseline_sha"
+
+python run_factory.py --repo repos/harbor-target --task-format harbor \
+  --baseline-commit "$baseline_sha" --count 1 --mock
+```
+
+Install the target's local test dependencies before running the factory matrix.
+Use the approved checkout and its dependency setup from the Fedora verification
+if you already have them. Remove `--mock` to generate tasks using your configured
+provider. Harbor builds its own Linux image using the pinned source and installs
+dependencies at build time.
+
+```text
+tasks/harbor/<task-id>/
+├── instruction.md
+├── task.toml
+├── environment/
+│   └── Dockerfile
+├── solution/
+│   ├── solve.sh
+│   └── solution.diff
+├── tests/
+│   ├── test.sh
+│   ├── factory.json
+│   ├── payload/
+│   └── src/
+└── validation_report.json
+```
+
+The factory publishes the task only after its verification matrix passes and
+Harbor records reward `0` with `nop` and reward `1` with `oracle`. It also
+checks that the original suite passes in both trials and that the generated
+tests which failed in the first trial passed in the second. Trial logs are under
+`tasks/harbor-harbor-jobs/<task-id>/` by default. Submit the complete task
+directory, including the verifier files and the environment build context.
+You can also rerun the published package directly.
+
+```bash
+task='tasks/harbor/<task-id>'
+harbor run -p "$task" -e docker -a nop
+harbor run -p "$task" -e docker -a oracle
+```
+
+### SWE-bench packages
+
 Verified tasks are automatically packaged into standardized directories ready for SWE-bench evaluation:
 
 ```text

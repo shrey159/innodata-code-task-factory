@@ -594,11 +594,7 @@ class NativeRunnerParserTests(unittest.TestCase):
 
             def fake_run(command, **kwargs):
                 if "--test-dir" in command:
-                    report_path = next(
-                        arg.split("=", 1)[1]
-                        for arg in command
-                        if arg.startswith("--output-junit=")
-                    )
+                    report_path = command[command.index("--output-junit") + 1]
                     with open(report_path, "w", encoding="utf-8") as report:
                         report.write(
                             '<testsuites tests="1"><testsuite tests="1">'

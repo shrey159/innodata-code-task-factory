@@ -500,7 +500,7 @@ endif()
             fd, xml_path = tempfile.mkstemp(suffix=".xml", prefix="ctest_")
             os.close(fd)
             try:
-                ctest_cmd = [ctest_bin, "--test-dir", build_dir, "--output-on-failure", f"--output-junit={xml_path}"]
+                ctest_cmd = [ctest_bin, "--test-dir", build_dir, "--output-on-failure", "--output-junit", xml_path]
                 if target_test:
                     ctest_cmd.extend(["-R", "^factory_feature_test$"])
                 tst = subprocess.run(

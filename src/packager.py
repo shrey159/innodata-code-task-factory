@@ -2,7 +2,7 @@
 """
 Feature 6: Standardized Task Packager.
 
-Standardizes and saves verified tasks into SWE-bench compliant task packages:
+Standardizes tasks into Harbor or SWE-bench task packages:
 - task.toml (language-calibrated runtime & test command)
 - instruction.md
 - solution/solution.diff
@@ -25,8 +25,9 @@ from .verifier import VerificationResult
 
 
 class TaskPackager:
-    def __init__(self, output_root: str):
+    def __init__(self, output_root: str, *, harbor=None):
         self.output_root = os.path.abspath(output_root)
+        self.harbor = harbor
         os.makedirs(self.output_root, exist_ok=True)
 
     def package(
@@ -45,8 +46,9 @@ class TaskPackager:
         rigor_check: Optional[Dict[str, Any]] = None,
         repo_path: str = "",
         generated_test_relpath: Optional[str] = None,
+        target_file: Optional[str] = None,
     ) -> str:
-        """Create a standardized SWE-bench task package directory.
+        """Create a task package and run the configured Harbor gate before publication.
 
         All artifacts are written to a temporary staging directory first.
         The completed package is moved to its final location only after
@@ -69,6 +71,7 @@ class TaskPackager:
             generated_test_relpath: The generated test relative path, as
                 determined during verification. If not provided, falls back
                 to the adapter's default computed path.
+            target_file: Selected repository source file, used for workspace selection.
 
         Returns:
             Absolute path to the created task directory.
@@ -106,9 +109,11 @@ class TaskPackager:
                 f"from src.verifier, got {type(verification).__name__}."
             )
         verification_valid = verification.is_valid
+        if self.harbor and (not verification_valid or not verification.step1_baseline_pass):
+            raise ValueError("Harbor tasks require a passing baseline and verified fail-to-pass evidence.")
 
         # Prevent task_id from escaping the output directory.
-        if os.path.basename(task_id) != task_id:
+        if os.path.basename(task_id) != task_id or task_id in (".", ".."):
             raise ValueError("task_id must be a valid directory name.")
 
         language_adapter = language_adapter or PythonAdapter()
@@ -132,7 +137,7 @@ class TaskPackager:
         # ---- Stage package in temporary directory ----
 
         staging_dir = tempfile.mkdtemp(
-            prefix=f"{task_id}_stage_",
+            prefix=f".{task_id}_stage_" if self.harbor else f"{task_id}_stage_",
             dir=self.output_root,
         )
 
@@ -141,7 +146,6 @@ class TaskPackager:
             test_path = os.path.join(staging_dir, *test_file_relpath.split("/"))
 
             os.makedirs(solution_dir, exist_ok=True)
-            os.makedirs(os.path.dirname(test_path), exist_ok=True)
 
             # 1. Write instruction.md
             with open(
@@ -156,34 +160,25 @@ class TaskPackager:
                 os.path.join(solution_dir, "solution.diff"),
                 "w",
                 encoding="utf-8",
+                newline="\n",
             ) as f:
                 f.write(solution_diff)
 
-            # 3. Write the language adapter's test file.
-            with open(
-                test_path,
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(test_code)
-
-            # 4. Write task.toml
             created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ")
-            toml_content = language_adapter.format_task_toml(
-                task_id=task_id,
-                repo_name=repo_name,
-                category=category,
-                created_at=created_at,
-                env_meta=environment,
-                repo_meta=repo_meta,
-            )
-
-            with open(
-                os.path.join(staging_dir, "task.toml"),
-                "w",
-                encoding="utf-8",
-            ) as f:
-                f.write(toml_content)
+            if not self.harbor:
+                os.makedirs(os.path.dirname(test_path), exist_ok=True)
+                with open(test_path, "w", encoding="utf-8") as f:
+                    f.write(test_code)
+                toml_content = language_adapter.format_task_toml(
+                    task_id=task_id,
+                    repo_name=repo_name,
+                    category=category,
+                    created_at=created_at,
+                    env_meta=environment,
+                    repo_meta=repo_meta,
+                )
+                with open(os.path.join(staging_dir, "task.toml"), "w", encoding="utf-8") as f:
+                    f.write(toml_content)
 
             # 5. Write validation_report.json
             report = {
@@ -214,6 +209,10 @@ class TaskPackager:
             }
             if rigor_check is not None:
                 report["rigor_check"] = rigor_check
+            if self.harbor:
+                self.harbor.write_and_validate(
+                    staging_dir, report, repo_path, test_file_relpath, test_code, target_file
+                )
 
             with open(
                 os.path.join(staging_dir, "validation_report.json"),
