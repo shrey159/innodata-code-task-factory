@@ -46,13 +46,18 @@ with tab_run:
         setup_env = st.checkbox("Bootstrap Dependencies (--setup-env)", value=False)
 
     c_opt4, c_opt5, c_opt6 = st.columns(3)
+    task_format = st.selectbox("Task package format", ["swebench", "harbor"])
+    baseline_commit = ""
+    if task_format == "harbor":
+        baseline_commit = st.text_input("Approved baseline commit (full SHA)",
+                                        help="Use the path to your clean local checkout in Target Repository.")
     with c_opt4:
         check_rigor = st.checkbox("Check Test Mutation Rigor (--check-rigor)", value=False)
     with c_opt5:
-        export_jsonl = st.checkbox("Export SWE-bench JSONL (--export-jsonl)", value=True)
+        export_jsonl = st.checkbox("Export SWE-bench JSONL (--export-jsonl)", value=True, disabled=task_format == "harbor")
     with c_opt6:
         export_name = st.text_input("JSONL filename", value="swebench_dataset.jsonl")
-    timeout_val = st.slider("Subprocess timeout (seconds)", 60, 1200, 600)
+    timeout_val = None if task_format == "harbor" else st.slider("Subprocess timeout (seconds)", 60, 1200, 600)
 
     if st.button("Launch Factory", type="primary"):
         cmd = [
@@ -69,7 +74,10 @@ with tab_run:
             cmd.append("--setup-env")
         if check_rigor:
             cmd.append("--check-rigor")
-        if export_jsonl:
+        if task_format == "harbor":
+            cmd.extend(["--task-format", "harbor", "--baseline-commit", baseline_commit,
+                        "--output", "tasks/harbor"])
+        elif export_jsonl:
             cmd.extend(["--export-jsonl", export_name])
         with st.spinner("Running multi-agent scan, synthesis, and 3-step verification..."):
             try:
@@ -83,12 +91,12 @@ with tab_run:
             st.code(proc.stdout + ("\n" + proc.stderr if proc.stderr else ""), language="text")
 
 with tab_tasks:
-    st.subheader("Verified SWE-bench Task Packages")
-    tasks_root = st.text_input("Tasks Directory", value="tasks")
+    st.subheader("Task Packages")
+    tasks_root = st.text_input("Tasks Directory", value="tasks/harbor" if task_format == "harbor" else "tasks")
     # confine tasks_root to workspace unless absolute
     if not os.path.isabs(tasks_root):
         tasks_root = os.path.join(WORKSPACE, tasks_root)
-    if st.button("Export Verified Tasks to SWE-bench JSONL"):
+    if st.button("Export Verified Tasks to SWE-bench JSONL", disabled=task_format == "harbor"):
         try:
             summary = export_swebench_jsonl(tasks_dir=tasks_root, output_path=os.path.join(tasks_root, "swebench_dataset.jsonl"))
             st.success(f"Exported {summary['exported_count']}/{summary['total_scanned']} verified tasks to {summary['output_path']}")
@@ -98,7 +106,7 @@ with tab_tasks:
     if os.path.isdir(tasks_root):
         task_dirs = sorted([
             d for d in os.listdir(tasks_root)
-            if os.path.isdir(os.path.join(tasks_root, d))
+            if not d.startswith(".") and os.path.isdir(os.path.join(tasks_root, d))
             and os.path.isfile(os.path.join(tasks_root, d, "instruction.md"))
         ])
         if not task_dirs:
@@ -125,6 +133,9 @@ with tab_tasks:
             m2.metric("Step 1 Baseline", "PASS" if checks.get("step1_baseline_pass") else "FAIL")
             m3.metric("Step 2 Negative (Fail-to-Pass)", "FAIL (OK)" if checks.get("step2_negative_fail") else "INVALID")
             m4.metric("Step 3 Positive", "PASS" if checks.get("step3_positive_pass") else "FAIL")
+            if report.get("harbor"):
+                harbor = report["harbor"]
+                st.write(f"Harbor {harbor['version']} recorded nop reward {harbor['nop_reward']} and Oracle reward {harbor['oracle_reward']}.")
 
             p1, p2 = st.columns(2)
             with p1:
